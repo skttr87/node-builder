@@ -1,0 +1,202 @@
+name: Build Node.js with libuv pipe fix
+
+on:
+  workflow_dispatch:
+    inputs:
+      node_version:
+        description: "Node.js release tag to build, for example v24.22.3"
+        required: true
+        default: v24.22.3
+        type: string
+
+jobs:
+  build:
+    name: Build Node.js (win-x64) with libuv pipe fix
+    runs-on: windows-2022
+    timeout-minutes: 360
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      NODE_VERSION: ${{ inputs.node_version }}
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 1. Download Node.js source, verify SHA-256, extract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $version = $env:NODE_VERSION
+          if ($version -notmatch '^v24\.\d+\.\d+$') { throw "node_version '$version' is not v24.x.y" }
+          $base = "https://nodejs.org/dist/$version"
+          $name = "node-$version.tar.gz"
+          $parent = Join-Path $env:RUNNER_TEMP 'node-src'
+          $dl = Join-Path $env:RUNNER_TEMP 'node-dl'
+          New-Item -ItemType Directory -Force -Path $parent, $dl | Out-Null
+          $tarball = Join-Path $dl $name
+          $sums = Join-Path $dl 'SHASUMS256.txt'
+          Invoke-WebRequest -Uri "$base/$name" -OutFile $tarball -UseBasicParsing
+          Invoke-WebRequest -Uri "$base/SHASUMS256.txt" -OutFile $sums -UseBasicParsing
+          $lines = @(Get-Content -LiteralPath $sums | Where-Object { $_ -match ('\s' + [regex]::Escape($name) + '$') })
+          if ($lines.Count -ne 1) { throw "expected exactly one SHASUMS256 entry for $name, found $($lines.Count)" }
+          $expected = (($lines[0] -split '\s+')[0]).ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $tarball).Hash.ToLowerInvariant()
+          "expected SHA-256: $expected"
+          "actual   SHA-256: $actual"
+          if ($expected -ne $actual) { throw 'SHA-256 mismatch for Node.js source tarball' }
+          & "$env:SystemRoot\System32\tar.exe" -xzf $tarball -C $parent
+          if ($LASTEXITCODE -ne 0) { throw 'tar extraction failed' }
+          $nodeRoot = Join-Path $parent $name.Replace('.tar.gz', '')
+          if (-not (Test-Path -LiteralPath (Join-Path $nodeRoot 'vcbuild.bat'))) { throw 'vcbuild.bat not found after extraction' }
+          [IO.File]::AppendAllText($env:GITHUB_ENV, "NODE_PARENT=$parent`nNODE_ROOT=$nodeRoot`nNODE_TARBALL_SHA256=$actual`n", [Text.UTF8Encoding]::new($false))
+
+      - name: 2. Apply the libuv pipe fix to deps/uv
+        shell: pwsh
+        env:
+          PATCH_FILE: ${{ github.workspace }}/patches/libuv-2cadaa401670.patch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GIT_CEILING_DIRECTORIES = $env:NODE_PARENT
+          $common = @('-p1', '--directory=deps/uv', '--include=deps/uv/src/win/pipe.c', $env:PATCH_FILE)
+          & git -C $env:NODE_ROOT apply --check --verbose @common
+          if ($LASTEXITCODE -ne 0) { throw 'git apply --check failed' }
+          & git -C $env:NODE_ROOT apply --verbose @common
+          if ($LASTEXITCODE -ne 0) { throw 'git apply failed' }
+          & git -C $env:NODE_ROOT apply --reverse --check --verbose @common
+          if ($LASTEXITCODE -ne 0) { throw 'patch is not present after apply (reverse check failed)' }
+          $pipe = Join-Path $env:NODE_ROOT 'deps\uv\src\win\pipe.c'
+          $needles = @(
+            'static void uv__init__is_app_container(void)',
+            'uv__is_appcontainer() ? "LOCAL\\" : ""'
+          )
+          foreach ($needle in $needles) {
+            $hits = @(Select-String -LiteralPath $pipe -SimpleMatch $needle)
+            if ($hits.Count -lt 1) { throw "fix line missing from pipe.c: $needle" }
+            "found in pipe.c: $needle"
+          }
+
+      - name: 3. Install NASM and build Node.js (release, x64, unsigned)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install nasm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'choco install nasm failed' }
+          $env:Path = "$env:ProgramFiles\NASM;$env:ProgramData\chocolatey\bin;$env:Path"
+          & nasm -v
+          if ($LASTEXITCODE -ne 0) { throw 'nasm is not available on PATH' }
+          Set-Location -LiteralPath $env:NODE_ROOT
+          cmd /c vcbuild.bat release x64 nosign
+          if ($LASTEXITCODE -ne 0) { throw 'vcbuild.bat failed' }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:NODE_ROOT 'Release\node.exe'))) { throw 'Release\node.exe was not produced' }
+
+      - name: 4. Smoke test the built node.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:NODE_ROOT 'Release\node.exe'
+          $out = & $exe -p "process.version+' '+process.versions.uv+' '+process.versions.modules"
+          if ($LASTEXITCODE -ne 0) { throw 'node.exe exited with an error' }
+          "smoke test output: $out"
+          $parts = "$out".Trim() -split ' '
+          if ($parts[0] -ne $env:NODE_VERSION) { throw "unexpected version: $($parts[0])" }
+          if ($parts[2] -ne '137') { throw "modules is $($parts[2]), expected 137" }
+
+      - name: Upload untested node.exe
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-exe-untested
+          path: ${{ env.NODE_ROOT }}\Release\node.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 5. Run Node.js pipe and child-process fork tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $logDir = Join-Path $env:RUNNER_TEMP 'test-logs'
+          New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+          $log = Join-Path $logDir 'node-tests-pipe-fork.tap'
+          Set-Location -LiteralPath $env:NODE_ROOT
+          & python tools/test.py -p tap --logfile $log --mode release 'parallel/test-pipe*' 'parallel/test-child-process-fork*'
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { throw "Node.js tests failed (exit $code)" }
+
+      - name: Upload test log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-tests-pipe-fork-log
+          path: ${{ runner.temp }}/test-logs/
+          if-no-files-found: warn
+
+      - name: 6. Package node.exe, LICENSE, BUILD-INFO.txt and SHA256SUMS
+        shell: pwsh
+        env:
+          LIBUV_COMMIT: 2cadaa40167050baf7c6905ac897e6fb57afb2c6
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = Join-Path $env:RUNNER_TEMP 'pkg'
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:NODE_ROOT 'Release\node.exe') -Destination $pkg
+          Copy-Item -LiteralPath (Join-Path $env:NODE_ROOT 'LICENSE') -Destination $pkg
+          $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $info = @(
+            'Build: not an official Node.js release (community build)',
+            "Node.js version: $env:NODE_VERSION",
+            "Node.js source tarball SHA-256 (verified against nodejs.org SHASUMS256.txt): $env:NODE_TARBALL_SHA256",
+            'Target: win-x64, release build, not code-signed',
+            "libuv commit: $env:LIBUV_COMMIT",
+            'libuv patch applied: only the src/win/pipe.c part of that commit (CI, CMakeLists.txt and test files are not applied)',
+            "Runner image: $env:ImageOS $env:ImageVersion",
+            "Workflow run: $runUrl",
+            "node-builder commit: $env:GITHUB_SHA"
+          )
+          [IO.File]::WriteAllText((Join-Path $pkg 'BUILD-INFO.txt'), (($info -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          $sumLines = foreach ($f in @('node.exe', 'LICENSE', 'BUILD-INFO.txt')) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $pkg $f)).Hash.ToLowerInvariant()
+            "$h  $f"
+          }
+          [IO.File]::WriteAllText((Join-Path $pkg 'SHA256SUMS'), (($sumLines -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          Get-Content -LiteralPath (Join-Path $pkg 'SHA256SUMS')
+
+      - name: 7. Attest build provenance for node.exe
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/pkg/node.exe
+
+      - name: 8. Create prerelease with GITHUB_TOKEN
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "$($env:NODE_VERSION)-codesbx1"
+          $pkg = Join-Path $env:RUNNER_TEMP 'pkg'
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notes = @(
+            "Community build of Node.js $($env:NODE_VERSION) for win-x64, with the libuv pipe fix from libuv commit 2cadaa40167050baf7c6905ac897e6fb57afb2c6 (only the src/win/pipe.c part is applied).",
+            '',
+            'This is not an official Node.js release.',
+            '',
+            'Verify with SHA256SUMS and: gh attestation verify node.exe --repo skttr87/node-builder',
+            '',
+            'Node.js is a trademark of its owners. This project is not affiliated with, endorsed by or sponsored by the Node.js project or the OpenJS Foundation.'
+          )
+          [IO.File]::WriteAllText($notesFile, (($notes -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
+          & gh release create $tag `
+            (Join-Path $pkg 'node.exe') `
+            (Join-Path $pkg 'LICENSE') `
+            (Join-Path $pkg 'BUILD-INFO.txt') `
+            (Join-Path $pkg 'SHA256SUMS') `
+            --title "Node.js $($env:NODE_VERSION) (win-x64, libuv pipe fix) - not an official Node.js release" `
+            --notes-file $notesFile `
+            --prerelease `
+            --target $env:TARGET_SHA
+          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
