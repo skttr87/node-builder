@@ -80,6 +80,64 @@ jobs:
             "found in pipe.c: $needle"
           }
 
+      - name: 2b. Rebrand node.exe resources (node.rc and node.ico)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-OrdinalCount {
+            param([string]$Text, [string]$Literal)
+            $count = 0
+            $idx = 0
+            while (($idx = $Text.IndexOf($Literal, $idx, [StringComparison]::Ordinal)) -ge 0) {
+              $count++
+              $idx += $Literal.Length
+            }
+            return $count
+          }
+          function Replace-OneLiteral {
+            param([string]$Text, [string]$Old, [string]$New)
+            $count = Get-OrdinalCount $Text $Old
+            if ($count -ne 1) { throw "expected exactly one occurrence of [$Old] in node.rc, found $count" }
+            return $Text.Replace($Old, $New)
+          }
+          $version = $env:NODE_VERSION
+          if ($version -notmatch '^v24\.\d+\.\d+$') { throw "node_version '$version' is not v24.x.y" }
+          $rcPath = Join-Path $env:NODE_ROOT 'src\res\node.rc'
+          $icoPath = Join-Path $env:NODE_ROOT 'src\res\node.ico'
+          $icoSrc = Join-Path $env:GITHUB_WORKSPACE 'branding\icon.ico'
+          if (-not (Test-Path -LiteralPath $rcPath -PathType Leaf)) { throw "node.rc not found: $rcPath" }
+          if (-not (Test-Path -LiteralPath $icoPath -PathType Leaf)) { throw "node.ico not found: $icoPath" }
+          if (-not (Test-Path -LiteralPath $icoSrc -PathType Leaf)) { throw "branding icon not found: $icoSrc" }
+          $origHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $icoPath).Hash
+          $srcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $icoSrc).Hash
+          if ($srcHash -eq $origHash) { throw 'branding icon is identical to the original node.ico' }
+          $rc = [IO.File]::ReadAllText($rcPath)
+          $newline = "`n"
+          if ($rc.Contains("`r`n")) { $newline = "`r`n" }
+          $iconLine = '1 ICON node.ico'
+          if ((Get-OrdinalCount $rc $iconLine) -ne 1) { throw "expected exactly one [$iconLine] in node.rc" }
+          $legal = 'VALUE "LegalCopyright", "Copyright Node.js contributors. MIT license."'
+          if ((Get-OrdinalCount $rc $legal) -ne 1) { throw 'LegalCopyright literal not found exactly once in node.rc' }
+          if ((Get-OrdinalCount $rc 'VALUE "Comments"') -ne 0) { throw 'node.rc already has a Comments value' }
+          $legalAt = $rc.IndexOf($legal, [StringComparison]::Ordinal)
+          $beforeLegal = $rc.Substring(0, $legalAt)
+          $indent = $beforeLegal.Substring($beforeLegal.LastIndexOf("`n") + 1)
+          if ($indent -notmatch '^[ \t]*$') { throw 'LegalCopyright line has unexpected content before the value' }
+          $rc = Replace-OneLiteral $rc 'VALUE "CompanyName", "Node.js"' 'VALUE "CompanyName", "Ihsan"'
+          $rc = Replace-OneLiteral $rc 'VALUE "ProductName", "Node.js"' 'VALUE "ProductName", "code-sbx runtime"'
+          $rc = Replace-OneLiteral $rc 'VALUE "FileDescription", "Node.js JavaScript Runtime"' ('VALUE "FileDescription", "code-sbx runtime (based on Node.js ' + $version + ')"')
+          $rc = Replace-OneLiteral $rc $legal ($legal + $newline + $indent + 'VALUE "Comments", "Not an official Node.js release."')
+          [IO.File]::WriteAllText($rcPath, $rc, [Text.UTF8Encoding]::new($false))
+          Copy-Item -LiteralPath $icoSrc -Destination $icoPath -Force
+          $newHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $icoPath).Hash
+          if ($newHash -ne $srcHash) { throw 'node.ico SHA-256 differs from branding/icon.ico after copy' }
+          if ($newHash -eq $origHash) { throw 'node.ico was not replaced' }
+          'node.rc StringFileInfo after rebrand:'
+          foreach ($line in ($rc -split "`r?`n")) {
+            if ($line -match 'CompanyName|ProductName|FileDescription|Comments|LegalCopyright') { "  $($line.Trim())" }
+          }
+          "node.ico replaced: SHA-256 $newHash (original $origHash)"
+
       - name: 3. Install NASM and build Node.js (release, x64, unsigned)
         shell: pwsh
         run: |
@@ -136,6 +194,11 @@ jobs:
           & python tools/test.py -p tap --logfile $log --mode release 'parallel/test-pipe*' 'parallel/test-child-process-fork*'
           $code = $LASTEXITCODE
           if ($code -ne 0) { throw "Node.js tests failed (exit $code)" }
+          if (-not (Test-Path -LiteralPath $log -PathType Leaf)) { throw "TAP log missing: $log" }
+          $ranLines = @(Get-Content -LiteralPath $log | Where-Object { $_ -match '^(not )?ok \d+ ' -and $_ -notlike '* # skip*' })
+          $ran = $ranLines.Count
+          "TAP tests run (excluding skipped): $ran"
+          if ($ran -lt 10) { throw "only $ran Node.js tests ran, expected at least 10" }
 
       - name: Upload test log
         if: always()
@@ -163,6 +226,7 @@ jobs:
             'Target: win-x64, release build, not code-signed',
             "libuv commit: $env:LIBUV_COMMIT",
             'libuv patch applied: only the src/win/pipe.c part of that commit (CI, CMakeLists.txt and test files are not applied)',
+            'Resource changes: src/res/node.rc strings CompanyName, ProductName and FileDescription changed, Comments added; src/res/node.ico replaced; LegalCopyright unchanged',
             "Runner image: $env:ImageOS $env:ImageVersion",
             "Workflow run: $runUrl",
             "node-builder commit: $env:GITHUB_SHA"
@@ -188,13 +252,14 @@ jobs:
           TARGET_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = "$($env:NODE_VERSION)-codesbx1"
+          $tag = "$($env:NODE_VERSION)-codesbx2"
           $pkg = Join-Path $env:RUNNER_TEMP 'pkg'
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           $notes = @(
             "Community build of Node.js $($env:NODE_VERSION) for win-x64, with the libuv pipe fix from libuv commit 2cadaa40167050baf7c6905ac897e6fb57afb2c6 (only the src/win/pipe.c part is applied).",
             '',
             'This is not an official Node.js release.',
+            'The node.exe icon and version resource are changed to code-sbx branding. The LegalCopyright string from Node.js is kept.',
             '',
             'Verify with SHA256SUMS and: gh attestation verify node.exe --repo skttr87/node-builder',
             '',
