@@ -1,21 +1,21 @@
-name: Build Node.js with libuv pipe fix
+name: Build codesbx3 candidate
 
 on:
   workflow_dispatch:
     inputs:
       node_version:
-        description: "Node.js release tag to build, for example v24.22.3"
+        description: "Pinned Node.js release tag (v24.22.3)"
         required: true
         default: v24.22.3
         type: string
 
 jobs:
   build:
-    name: Build Node.js (win-x64) with libuv pipe fix
+    name: Build and verify codesbx3 (win-x64)
     runs-on: windows-2022
     timeout-minutes: 360
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     env:
@@ -33,6 +33,7 @@ jobs:
           $ProgressPreference = 'SilentlyContinue'
           $version = $env:NODE_VERSION
           if ($version -notmatch '^v24\.\d+\.\d+$') { throw "node_version '$version' is not v24.x.y" }
+          if ($version -cne 'v24.22.3') { throw 'Rebaseline before changing Node.js versions' }
           $base = "https://nodejs.org/dist/$version"
           $name = "node-$version.tar.gz"
           $parent = Join-Path $env:RUNNER_TEMP 'node-src'
@@ -45,6 +46,7 @@ jobs:
           $lines = @(Get-Content -LiteralPath $sums | Where-Object { $_ -match ('\s' + [regex]::Escape($name) + '$') })
           if ($lines.Count -ne 1) { throw "expected exactly one SHASUMS256 entry for $name, found $($lines.Count)" }
           $expected = (($lines[0] -split '\s+')[0]).ToLowerInvariant()
+          if ($expected -ne '4690edccae352134bbe31d844b37898f2a28b2c3d67901d0112fb6c4996d556a') { throw 'Unexpected upstream source digest' }
           $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $tarball).Hash.ToLowerInvariant()
           "expected SHA-256: $expected"
           "actual   SHA-256: $actual"
@@ -55,30 +57,33 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $nodeRoot 'vcbuild.bat'))) { throw 'vcbuild.bat not found after extraction' }
           [IO.File]::AppendAllText($env:GITHUB_ENV, "NODE_PARENT=$parent`nNODE_ROOT=$nodeRoot`nNODE_TARBALL_SHA256=$actual`n", [Text.UTF8Encoding]::new($false))
 
-      - name: 2. Apply the libuv pipe fix to deps/uv
+      - name: 2. Verify and apply pinned libuv fixes
         shell: pwsh
-        env:
-          PATCH_FILE: ${{ github.workspace }}/patches/libuv-2cadaa401670.patch
         run: |
           $ErrorActionPreference = 'Stop'
           $env:GIT_CEILING_DIRECTORIES = $env:NODE_PARENT
-          $common = @('-p1', '--directory=deps/uv', '--include=deps/uv/src/win/pipe.c', $env:PATCH_FILE)
-          & git -C $env:NODE_ROOT apply --check --verbose @common
-          if ($LASTEXITCODE -ne 0) { throw 'git apply --check failed' }
-          & git -C $env:NODE_ROOT apply --verbose @common
-          if ($LASTEXITCODE -ne 0) { throw 'git apply failed' }
-          & git -C $env:NODE_ROOT apply --reverse --check --verbose @common
-          if ($LASTEXITCODE -ne 0) { throw 'patch is not present after apply (reverse check failed)' }
-          $pipe = Join-Path $env:NODE_ROOT 'deps\uv\src\win\pipe.c'
-          $needles = @(
-            'static void uv__init__is_app_container(void)',
-            'uv__is_appcontainer() ? "LOCAL\\" : ""'
-          )
-          foreach ($needle in $needles) {
-            $hits = @(Select-String -LiteralPath $pipe -SimpleMatch $needle)
-            if ($hits.Count -lt 1) { throw "fix line missing from pipe.c: $needle" }
-            "found in pipe.c: $needle"
+          function Apply-LibuvPatch($file, $hash, $target, $marker) {
+            $patch = Join-Path $env:GITHUB_WORKSPACE "patches/$file"
+            if ((Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash -ne $hash) {
+              throw "Patch digest mismatch for $file"
+            }
+            $source = Join-Path $env:NODE_ROOT "deps/uv/src/win/$target"
+            if (Select-String -LiteralPath $source -SimpleMatch $marker -Quiet) {
+              throw "Possible upstream fix in $target. Review whether to retire $file."
+            }
+            $common = @('-p1', '--directory=deps/uv', "--include=deps/uv/src/win/$target", $patch)
+            & git -C $env:NODE_ROOT apply --check --verbose @common
+            if ($LASTEXITCODE -ne 0) { throw "Patch drift in $target" }
+            & git -C $env:NODE_ROOT apply --verbose @common
+            if ($LASTEXITCODE -ne 0) { throw "Could not apply $file" }
+            & git -C $env:NODE_ROOT apply --reverse --check --verbose @common
+            if ($LASTEXITCODE -ne 0) { throw "Reverse check failed for $file" }
+            if (!(Select-String -LiteralPath $source -SimpleMatch $marker -Quiet)) {
+              throw "Expected change missing in $target"
+            }
           }
+          Apply-LibuvPatch 'libuv-2cadaa401670.patch' '69c9776d5d93346620e71019ad8931e949427d06d4dca1213f3f517af9027327' 'pipe.c' 'uv__is_appcontainer() ? "LOCAL\\" : ""'
+          Apply-LibuvPatch 'libuv-b05973ed36b2.patch' '2818a742acc11f518ec6f6b14fb109594959136f69b285fd028b23b96d5cc19c' 'thread.c' 'flags |= STACK_SIZE_PARAM_IS_A_RESERVATION;'
 
       - name: 2b. Rebrand node.exe resources (node.rc and node.ico)
         shell: pwsh
@@ -164,25 +169,6 @@ jobs:
           if ($parts[0] -ne $env:NODE_VERSION) { throw "unexpected version: $($parts[0])" }
           if ($parts[2] -ne '137') { throw "modules is $($parts[2]), expected 137" }
 
-      - name: Stage untested node.exe with LICENSE and notice
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $dir = Join-Path $env:RUNNER_TEMP 'untested'
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          Copy-Item -LiteralPath (Join-Path $env:NODE_ROOT 'Release\node.exe') -Destination $dir
-          Copy-Item -LiteralPath (Join-Path $env:NODE_ROOT 'LICENSE') -Destination $dir
-          $text = "Untested community build of Node.js $($env:NODE_VERSION) with libuv commit 2cadaa40167050baf7c6905ac897e6fb57afb2c6 (src/win/pipe.c only). Not an official Node.js release."
-          [IO.File]::WriteAllText((Join-Path $dir 'NOT-OFFICIAL.txt'), ($text + "`n"), [Text.UTF8Encoding]::new($false))
-
-      - name: Upload untested node.exe
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: node-exe-untested
-          path: ${{ runner.temp }}/untested/
-          if-no-files-found: error
-          retention-days: 7
-
       - name: 5. Run Node.js pipe and child-process fork tests
         shell: pwsh
         run: |
@@ -199,6 +185,22 @@ jobs:
           $ran = $ranLines.Count
           "TAP tests run (excluding skipped): $ran"
           if ($ran -lt 10) { throw "only $ran Node.js tests ran, expected at least 10" }
+
+      - name: Test four-worker memory growth, filesystem, child processes, worker threads and gzip
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metrics = Join-Path $env:RUNNER_TEMP 'test-logs/runtime.json'
+          $exe = Join-Path $env:NODE_ROOT 'Release/node.exe'
+          & python scripts/check-runtime.py $exe $metrics
+          $code = $LASTEXITCODE
+          if (Test-Path -LiteralPath $metrics) {
+            $r = Get-Content -LiteralPath $metrics -Raw | ConvertFrom-Json
+            "### $env:NODE_VERSION-codesbx3 Windows x64" >> $env:GITHUB_STEP_SUMMARY
+            "Executable $($r.node_bytes) bytes. Median probe startup $($r.median_startup_ms) ms. Median private commit growth $($r.median_private_delta_mib) MiB with four workers." >> $env:GITHUB_STEP_SUMMARY
+          }
+          if ($code -ne 0) { throw "Runtime checks failed ($code)" }
 
       - name: Upload test log
         if: always()
@@ -218,6 +220,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $pkg | Out-Null
           Copy-Item -LiteralPath (Join-Path $env:NODE_ROOT 'Release\node.exe') -Destination $pkg
           Copy-Item -LiteralPath (Join-Path $env:NODE_ROOT 'LICENSE') -Destination $pkg
+          Copy-Item -LiteralPath (Join-Path $env:RUNNER_TEMP 'test-logs/runtime.json') -Destination $pkg
           $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
           $info = @(
             'Build: not an official Node.js release (community build)',
@@ -225,14 +228,16 @@ jobs:
             "Node.js source tarball SHA-256 (verified against nodejs.org SHASUMS256.txt): $env:NODE_TARBALL_SHA256",
             'Target: win-x64, release build, not code-signed',
             "libuv commit: $env:LIBUV_COMMIT",
-            'libuv patch applied: only the src/win/pipe.c part of that commit (CI, CMakeLists.txt and test files are not applied)',
+            'Pipe patch scope: src/win/pipe.c only',
+            'Stack reservation: b05973ed36b2de7ca51a3dca9cfa9160b42fe34d (src/win/thread.c)',
+            'Candidate: v24.22.3-codesbx3, pending sandbox acceptance',
             'Resource changes: src/res/node.rc strings CompanyName, ProductName and FileDescription changed, Comments added; src/res/node.ico replaced; LegalCopyright unchanged',
             "Runner image: $env:ImageOS $env:ImageVersion",
             "Workflow run: $runUrl",
             "node-builder commit: $env:GITHUB_SHA"
           )
           [IO.File]::WriteAllText((Join-Path $pkg 'BUILD-INFO.txt'), (($info -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
-          $sumLines = foreach ($f in @('node.exe', 'LICENSE', 'BUILD-INFO.txt')) {
+          $sumLines = foreach ($f in @('node.exe', 'LICENSE', 'BUILD-INFO.txt', 'runtime.json')) {
             $h = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $pkg $f)).Hash.ToLowerInvariant()
             "$h  $f"
           }
@@ -244,35 +249,10 @@ jobs:
         with:
           subject-path: ${{ runner.temp }}/pkg/node.exe
 
-      - name: 8. Create prerelease with GITHUB_TOKEN
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TARGET_SHA: ${{ github.sha }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = "$($env:NODE_VERSION)-codesbx2"
-          $pkg = Join-Path $env:RUNNER_TEMP 'pkg'
-          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          $notes = @(
-            "Community build of Node.js $($env:NODE_VERSION) for win-x64, with the libuv pipe fix from libuv commit 2cadaa40167050baf7c6905ac897e6fb57afb2c6 (only the src/win/pipe.c part is applied).",
-            '',
-            'This is not an official Node.js release.',
-            'The node.exe icon and version resource are changed to code-sbx branding. The LegalCopyright string from Node.js is kept.',
-            '',
-            'Verify with SHA256SUMS and: gh attestation verify node.exe --repo skttr87/node-builder',
-            '',
-            'Node.js is a trademark of its owners. This project is not affiliated with, endorsed by or sponsored by the Node.js project or the OpenJS Foundation.'
-          )
-          [IO.File]::WriteAllText($notesFile, (($notes -join "`n") + "`n"), [Text.UTF8Encoding]::new($false))
-          & gh release create $tag `
-            (Join-Path $pkg 'node.exe') `
-            (Join-Path $pkg 'LICENSE') `
-            (Join-Path $pkg 'BUILD-INFO.txt') `
-            (Join-Path $pkg 'SHA256SUMS') `
-            --title "Node.js $($env:NODE_VERSION) (win-x64, libuv pipe fix) - not an official Node.js release" `
-            --notes-file $notesFile `
-            --prerelease `
-            --target $env:TARGET_SHA
-          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+      - name: 8. Upload tested candidate without publishing a release
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-v24.22.3-codesbx3-win-x64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pkg/
+          if-no-files-found: error
+          retention-days: 14

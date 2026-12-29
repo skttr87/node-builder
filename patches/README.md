@@ -19,3 +19,9 @@ Only the `src/win/pipe.c` part of the commit is applied to `deps/uv` (the workfl
 - `test/appcontainer.c`, `test/task.h`, `test/test-fs-readdir.c`, `test/test-fs.c`, `test/test-pipe-connect-multiple.c`, `test/test-spawn.c`, `test/test-tcp-write-fail.c`
 
 The patch file itself is not edited; the include filter is applied by `git apply` when the workflow runs.
+
+## libuv-b05973ed36b2.patch
+
+Unmodified [upstream change #5279](https://github.com/libuv/libuv/commit/b05973ed36b2de7ca51a3dca9cfa9160b42fe34d), MIT, limited to src/win/thread.c. SHA-256 `2818a742acc11f518ec6f6b14fb109594959136f69b285fd028b23b96d5cc19c`.
+
+Windows reserves the explicit stack size and commits pages on demand. This affects threads with explicit stack sizes beyond the libuv pool. Keep the four-worker default. Review both patches on a version change. An existing marker, digest mismatch or failed context check stops the build for review.
